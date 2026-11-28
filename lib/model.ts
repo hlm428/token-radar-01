@@ -127,6 +127,7 @@ export interface RadarRow {
   implied_value_usd: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  watchlist: boolean;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -140,6 +141,18 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** The same model, run on the protocols that already issued: what radar-2 would have implied against what the market actually paid. */
+export interface Backtest {
+  n: number;
+  median_ratio: number;
+  mean_log_ratio: number;
+  within2: number;
+  within3: number;
+  within5: number;
+  spearman: number;
+  log_corr: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -150,7 +163,9 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  floor_extra_size: number;
   live_size: number;
+  backtest: Backtest;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -223,14 +238,8 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/**
- * Whether a protocol is a genuine pre-token protocol by the house's own
- * watchlist rule: no token, not a wrapped/staked/bridged product, not a
- * versioned pool, not an exchange's product. The watchlist applies this
- * rule at or above the floor; the early radar applies it below the floor.
- */
-export function isGenuinePreToken(p: SnapshotProtocol): boolean {
-  if (!isPreToken(p)) return false;
+/** The category and name shape a genuine pre-token protocol has: not a wrapped, staked or bridged product, not a versioned pool, not an exchange's product. */
+export function passesShapeRule(p: SnapshotProtocol): boolean {
   if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) return false;
   if (VERSIONED.test(p.name)) return false;
   if (WRAPPED_WORD.test(p.name)) return false;
@@ -238,29 +247,29 @@ export function isGenuinePreToken(p: SnapshotProtocol): boolean {
   return true;
 }
 
-/** The snapshot's protocol by slug. */
-function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
-  return new Map(protocols.map((p) => [p.slug, p]));
+/**
+ * Whether a protocol is a genuine pre-token protocol by the house's own
+ * watchlist rule: no token, not a wrapped/staked/bridged product, not a
+ * versioned pool, not an exchange's product. The watchlist applies this
+ * rule at or above the floor; the early radar applies it below the floor.
+ */
+export function isGenuinePreToken(p: SnapshotProtocol): boolean {
+  return isPreToken(p) && passesShapeRule(p);
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
-  // board's coverage is the gate's row and is never gambled on a missing record).
-  for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+  // Every genuine pre-token protocol in the snapshot: the watchlist is
+  // DefiLlama's own 40, but the same rule finds 20 more above the floor
+  // that it does not carry, plus the early rows below the floor. The
+  // watchlist is a floor, never a ceiling, and a protocol the rule clears
+  // is on the board whether or not the watchlist names it.
+  for (const p of snapshot.protocols) {
+    if (isGenuinePreToken(p)) chosen.set(p.slug, p);
   }
-  // The early radar: genuine pre-token protocols below the watchlist floor, by TVL. Never a replacement
-  // for a watchlist row: a chosen protocol stays chosen.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isGenuinePreToken(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
     const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model);
@@ -369,22 +378,47 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
-/** The category's weekly qualifying action. */
-function weeklyFor(p: SnapshotProtocol): string {
+/** The category's weekly qualifying action, named for the protocol and its chain so two rows of the same category do not read alike. */
+function weeklyFor(p: SnapshotProtocol, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral'))
-    return 'Make one qualifying action each week, such as a supply, a borrow or a repayment.';
+  const name = p.name;
+  if (c.includes('risk curators') || c.includes('onchain capital allocator') || c.includes('curator'))
+    return `Check ${name}'s vault allocation on ${chain} once a week and top up or rebalance the position.`;
+  if (c.includes('restaking') || c.includes('staking pool'))
+    return `Restake or claim rewards through ${name} on ${chain} once a week and keep the receipt.`;
+  if (c.includes('rwa'))
+    return `Check ${name}'s yield-bearing asset on ${chain} once a week and mint or redeem a small amount.`;
+  if (c.includes('yield aggregator') || c === 'yield' || c.includes('yield'))
+    return `Harvest or compound ${name}'s yield on ${chain} once a week and keep the position open.`;
+  if (c.includes('uncollateralized') || c.includes('lend') || c.includes('cdp') || c.includes('collateral'))
+    return `Supply or borrow USDC on ${name} on ${chain} once a week so the position stays active.`;
   if (c.includes('dex') || c.includes('liquidity manager') || c.includes('leveraged farm'))
-    return 'Make one qualifying action each week, such as a swap, adding liquidity or rebalancing the range.';
-  if (c.includes('derivative') || c.includes('basis trading') || c.includes('interest rate') || c.includes('perpetual'))
-    return 'Make one qualifying action each week, such as opening, closing or rebalancing one small position.';
+    return `Swap, add liquidity or rebalance the range on ${name} on ${chain} once a week.`;
+  if (c.includes('basis trading'))
+    return `Roll or adjust the basis position on ${name} on ${chain} once a week.`;
+  if (c.includes('interest rate') || c.includes('derivative') || c.includes('perpetual'))
+    return `Open, close or rebalance one small hedge on ${name} on ${chain} once a week.`;
   if (c.includes('prediction'))
-    return 'Make one qualifying action each week, such as placing or settling one market position.';
+    return `Place or settle one market position on ${name} on ${chain} once a week.`;
   if (c.includes('governance'))
-    return 'Make one qualifying action each week, such as voting in a round or delegating your stake.';
+    return `Vote in a round or delegate your stake on ${name} on ${chain} once a week.`;
+  if (c.includes('insurance'))
+    return `Check the cover on ${name} on ${chain} once a week and renew or claim as needed.`;
+  if (c.includes('card'))
+    return `Spend once with ${name}'s card on ${chain} each week and keep the receipt.`;
+  if (c.includes('index'))
+    return `Check ${name}'s index on ${chain} once a week and rebalance or hold the position.`;
+  if (c.includes('dual-token') || c.includes('stablecoin wrapper') || c.includes('stable'))
+    return `Mint or redeem the stable asset through ${name} on ${chain} once a week.`;
+  if (c.includes('anchor btc') || c.includes('decentralized btc'))
+    return `Check the Bitcoin-backed asset on ${name} on ${chain} once a week and mint or redeem a small amount.`;
+  if (c.includes('cedefi'))
+    return `Check ${name}'s managed vault on ${chain} once a week and top up or rebalance the shares.`;
+  if (c.includes('farm'))
+    return `Harvest or compound the farm on ${name} on ${chain} once a week.`;
   if (c.includes('chain') || c.includes('payments'))
-    return 'Make one qualifying action each week, such as one transfer or one payment through the protocol.';
-  return 'Make one qualifying action each week, such as a deposit, a swap, a vote or a claim.';
+    return `Make one transfer or payment through ${name} on ${chain} once a week.`;
+  return `Deposit, swap or vote on ${name} on ${chain} once a week so the position stays active.`;
 }
 
 /**
@@ -397,7 +431,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
-  const weekly = weeklyFor(p);
+  const weekly = weeklyFor(p, chain);
   return [
     {
       text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.',
@@ -449,8 +483,68 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+/**
+ * The backtest: the same radar-2 model, applied to the live-token protocols
+ * that would pass the board's shape rule if they had no token, against the
+ * market caps they actually reached. A protocol that already trades is the
+ * closest thing to a held-out answer this snapshot holds: the model's
+ * constants were never fitted to these rows. The median ratio says whether
+ * the 0.30 base multiple is roughly right on average; the spread says how
+ * much a market cap also reflects token supply and speculation, which TVL
+ * cannot see. Nothing here is invented: every figure is the snapshot's own.
+ */
+export function backtest(snapshot: Snapshot, model: ModelConstants = MODEL): Backtest {
+  const scored = snapshot.protocols
+    .filter((p) => !isPreToken(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0 && passesShapeRule(p))
+    .map((p) => {
+      const { implied } = impliedValue(p, snapshot.as_of, model);
+      return { implied, mcap: p.mcap_usd!, ratio: implied / p.mcap_usd! };
+    });
+  const n = scored.length;
+  const ratios = scored.map((s) => s.ratio).sort((a, b) => a - b);
+  const median = n % 2 === 1 ? ratios[Math.floor(n / 2)]! : (ratios[n / 2 - 1]! + ratios[n / 2]!) / 2;
+  const meanLog = scored.reduce((a, s) => a + Math.log10(s.ratio), 0) / n;
+  const within = (lo: number, hi: number) => scored.filter((s) => s.ratio >= lo && s.ratio <= hi).length;
+  const rankOf = (vals: number[]): number[] => {
+    const order = vals.map((v, i) => ({ v, i })).sort((a, b) => b.v - a.v);
+    const r = new Array<number>(vals.length);
+    order.forEach((x, ri) => {
+      r[x.i] = ri + 1;
+    });
+    return r;
+  };
+  const ri = rankOf(scored.map((s) => s.implied));
+  const rm = rankOf(scored.map((s) => s.mcap));
+  let d2 = 0;
+  for (let i = 0; i < n; i++) d2 += (ri[i]! - rm[i]!) ** 2;
+  const spearman = 1 - (6 * d2) / (n * (n * n - 1));
+  const xs = scored.map((s) => Math.log10(s.implied));
+  const ys = scored.map((s) => Math.log10(s.mcap));
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let cov = 0;
+  let vx = 0;
+  let vy = 0;
+  for (let i = 0; i < n; i++) {
+    cov += (xs[i]! - mx) * (ys[i]! - my);
+    vx += (xs[i]! - mx) ** 2;
+    vy += (ys[i]! - my) ** 2;
+  }
+  const round3 = (x: number): number => Math.round(x * 1000) / 1000;
+  return {
+    n,
+    median_ratio: round3(median),
+    mean_log_ratio: round3(meanLog),
+    within2: within(0.5, 2),
+    within3: within(1 / 3, 3),
+    within5: within(0.2, 5),
+    spearman: round3(spearman),
+    log_corr: round3(cov / Math.sqrt(vx * vy)),
+  };
+}
+
 /** A board row's compact form for data.js, with the farm plan generated in the page. */
-export function radarRow(row: BoardRow): RadarRow {
+export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
   return {
     rank: row.rank,
     slug: row.slug,
@@ -465,6 +559,7 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    watchlist: watchlist.has(row.slug),
   };
 }
 
@@ -472,7 +567,9 @@ export function radarRow(row: BoardRow): RadarRow {
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
-  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const watchlist = new Set(snapshot.watchlist);
+  const early = board.filter((r) => r.tvl_usd < snapshot.floor_usd).length;
+  const floorExtra = board.filter((r) => r.tvl_usd >= snapshot.floor_usd && !watchlist.has(r.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -482,8 +579,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
+    floor_extra_size: floorExtra,
     live_size: live.length,
-    rows: board.map(radarRow),
+    backtest: backtest(snapshot, model),
+    rows: board.map((r) => radarRow(r, watchlist)),
     live,
   };
   return { board, radar };
